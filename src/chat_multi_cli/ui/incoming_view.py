@@ -14,7 +14,12 @@ from PySide6.QtWidgets import (
 )
 
 from chat_multi_cli.models import TicketBrief
-from chat_multi_cli.ui.viewmodels import INCOMING_TITLE, client_name, format_time
+from chat_multi_cli.ui.viewmodels import (
+    INCOMING_TITLE,
+    client_name,
+    format_time,
+    ticket_preview,
+)
 from chat_multi_cli.ui.widgets import Placeholder
 
 
@@ -167,15 +172,9 @@ class IncomingView(QWidget):
 
 
 def _preview(ticket: TicketBrief) -> str:
-    """Превью заявки: последнее сообщение, иначе текст самой заявки.
+    """Превью карточки: последнее сообщение, иначе текст самой заявки.
 
-    Новая заявка может ещё не иметь ни одного сообщения в диалоге — тогда
-    показываем текст, с которым клиент её создал. Если же он дописал что-то,
-    не дожидаясь принятия, видно самое свежее сообщение.
+    Логика одна на весь UI — живёт в viewmodels.ticket_preview; здесь имя
+    сохранено, потому что именно под ним карточка описана в тестах.
     """
-    last = ticket.last_message
-    if last is not None and last.preview:
-        return last.preview
-    if ticket.text.strip():
-        return ticket.text.strip()
-    return ticket.subject
+    return ticket_preview(ticket)

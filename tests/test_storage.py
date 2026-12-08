@@ -19,6 +19,7 @@ from chat_multi_cli.storage.writer import (
     save_profile,
     set_cursor,
     show_ticket,
+    upsert_message,
     upsert_messages,
     upsert_ticket,
 )
@@ -596,6 +597,62 @@ def test_feed_derives_last_message_from_history(writer: WriterThread, repo: Repo
     assert len(feed) == 1
     assert feed[0].last_message is not None
     assert feed[0].last_message.preview == "Уточняю детали"
+
+
+def test_last_message_sender_name_from_local_history(writer: WriterThread, repo: Repo) -> None:
+    """Имя автора последнего сообщения для строки списка берётся из истории.
+
+    Сервер в last_message отдаёт только роль отправителя, а имя лежит в
+    messages.sender_name — ровно у того сообщения, чьё превью стоит в заявке.
+    """
+    _write(
+        writer,
+        lambda conn: upsert_ticket(
+            conn,
+            Ticket.from_payload(
+                ticket_payload(
+                    "t1",
+                    last_message={"seq": 2, "sender": "master", "preview": "Запишитесь на завтра"},
+                )
+            ),
+        ),
+    )
+    _write(
+        writer,
+        lambda conn: upsert_message(
+            conn,
+            Message.from_payload(
+                message_payload(
+                    "m2", seq=2, ticket_id="t1", sender="master", text="Запишитесь на завтра"
+                )
+            ),
+        ),
+    )
+
+    last = repo.feed()[0].last_message
+    assert last is not None
+    assert last.sender == "master"
+    assert last.sender_name == "Иванов Иван"
+
+
+def test_last_message_sender_name_empty_without_history(writer: WriterThread, repo: Repo) -> None:
+    """Сообщения ещё нет локально — имени нет, UI покажет роль отправителя."""
+    _write(
+        writer,
+        lambda conn: upsert_ticket(
+            conn,
+            Ticket.from_payload(
+                ticket_payload(
+                    "t1",
+                    last_message={"seq": 7, "sender": "master", "preview": "Ждём вас завтра"},
+                )
+            ),
+        ),
+    )
+
+    last = repo.feed()[0].last_message
+    assert last is not None
+    assert last.sender_name == ""
 
 
 def test_writer_reports_task_errors(writer: WriterThread) -> None:

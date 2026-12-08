@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QMouseEvent
+from PySide6.QtGui import QMouseEvent, QShowEvent
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -52,11 +52,25 @@ class PendingMessage:
     baseline_seq: int
 
 
-def _scroll_to_bottom(area: QScrollArea) -> None:
-    QTimer.singleShot(
-        0,
-        lambda: area.verticalScrollBar().setValue(area.verticalScrollBar().maximum()),
-    )
+@dataclass(frozen=True, slots=True)
+class _ScrollRequest:
+    """Запрос на прокрутку диалога, переживающий несколько проходов event loop.
+
+    Прокрутка не может быть одним вызовом setValue: пока чат скрыт, layout
+    пузырей не активирован и у скроллбара maximum = 0, а перерисовка сначала
+    обнуляет диапазон (значение зажимается в 0) и лишь потом возвращает его.
+    Поэтому запрос применяется на каждом изменении диапазона и на отложенном
+    flush'е — до тех пор, пока контент не встанет на место.
+
+    generation нужен, чтобы отложенный flush старого запроса не закрыл новый:
+    подряд идут сразу два запроса (открытие чата и его перерисовка), и без
+    нумерации первый таймер погасил бы второй.
+    """
+
+    #: True — в самый низ, False — вернуть value (позиция чтения).
+    to_bottom: bool
+    value: int = 0
+    generation: int = 0
 
 
 class TicketHeader(QFrame):
@@ -254,6 +268,7 @@ class ChatView(QWidget):
         self.scroll_area.setWidgetResizable(True)
         self.scroll_area.setFrameShape(QFrame.Shape.NoFrame)
         self.scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.scroll_area.verticalScrollBar().rangeChanged.connect(self._on_range_changed)
 
         self.bubble_host = QWidget()
         self.bubble_host.setObjectName("chatBackground")
@@ -277,6 +292,9 @@ class ChatView(QWidget):
         self.messages: list[Message] = []
         #: отправленные, но ещё не подтверждённые сервером (оптимистичный пузырь)
         self.pending: list[PendingMessage] = []
+        #: активный запрос прокрутки и счётчик поколений для flush'ей
+        self._scroll_request: _ScrollRequest | None = None
+        self._scroll_generation = 0
 
     def show_ticket(
         self,
@@ -294,14 +312,66 @@ class ChatView(QWidget):
         self.composer.set_enabled_state(ticket.is_closed if ticket else True)
         self.redraw()
         if scroll_to_bottom or was_at_bottom:
-            _scroll_to_bottom(self.scroll_area)
+            self.scroll_to_bottom()
+
+    def scroll_to_bottom(self) -> None:
+        """Поставить диалог в самый низ (см. _ScrollRequest)."""
+        self._request_scroll(to_bottom=True)
+
+    def _restore_scroll(self, value: int) -> None:
+        """Вернуть прежнюю позицию чтения после перерисовки."""
+        self._request_scroll(to_bottom=False, value=value)
+
+    def _request_scroll(self, *, to_bottom: bool, value: int = 0) -> None:
+        self._scroll_generation += 1
+        generation = self._scroll_generation
+        self._scroll_request = _ScrollRequest(
+            to_bottom=to_bottom, value=value, generation=generation
+        )
+        QTimer.singleShot(0, lambda: self._flush_scroll(generation))
+
+    def _flush_scroll(self, generation: int) -> None:
+        """Применить запрос на следующем проходе event loop."""
+        request = self._scroll_request
+        if request is None or request.generation != generation:
+            return  # отложенный flush устарел: запрос уже заменён новым
+        self._apply_scroll(request)
+
+    def _on_range_changed(self, _minimum: int, _maximum: int) -> None:
+        """Диапазон изменился: контент разложили, показали чат или он вырос."""
+        if self._scroll_request is not None:
+            self._apply_scroll(self._scroll_request)
+
+    def _apply_scroll(self, request: _ScrollRequest) -> None:
+        bar = self.scroll_area.verticalScrollBar()
+        if request.to_bottom:
+            bar.setValue(bar.maximum())
+        else:
+            bar.setValue(min(request.value, bar.maximum()))
+        # maximum == 0 — перерисовка ещё не дошла до конца либо чат короче
+        # окна: запрос остаётся в силе, пока контент не встанет на место.
+        if self.isVisible() and bar.maximum() > 0:
+            self._scroll_request = None
+
+    def showEvent(self, event: QShowEvent) -> None:
+        super().showEvent(event)
+        if self._scroll_request is not None:
+            QTimer.singleShot(0, lambda: self._flush_scroll(self._scroll_generation))
 
     def redraw(self) -> None:
+        """Пересобрать пузыри, не теряя позицию чтения.
+
+        clear_layout обнуляет диапазон скроллбара, и текущее значение
+        зажимается в 0: без восстановления любая перерисовка (обновление
+        списка, снятие оптимистичного пузыря) сбрасывала бы диалог вверх.
+        """
+        position = self.scroll_area.verticalScrollBar().value()
         clear_layout(self.bubble_layout)
         if self.ticket is None:
             return
         for message in self.visible_messages():
             self.bubble_layout.addWidget(self._build(message))
+        self._restore_scroll(position)
 
     def visible_messages(self) -> list[Message]:
         """Кэш диалога плюс вводное сообщение и неподтверждённые отправки.
@@ -376,7 +446,7 @@ class ChatView(QWidget):
             return
         self.pending.append(PendingMessage(message=entry, baseline_seq=baseline_seq))
         self.redraw()
-        _scroll_to_bottom(self.scroll_area)
+        self.scroll_to_bottom()
 
     def take_pending(self, entry: Message, confirmed_seq: int | None = None) -> None:
         """Снять оптимистичный пузырь (сервер подтвердил или ошибка).
@@ -405,7 +475,7 @@ class ChatView(QWidget):
             return
         self.messages.append(message)
         self.bubble_layout.addWidget(self._build(message))
-        _scroll_to_bottom(self.scroll_area)
+        self.scroll_to_bottom()
 
     def at_bottom(self) -> bool:
         """Диалог доскроллен до низа (параметр сохранения позиции при рефреше)."""

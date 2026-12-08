@@ -29,7 +29,8 @@ BUBBLE_SYSTEM = QColor("#eceff3")
 TICKET_NEW = QColor("#ffffff")
 TICKET_NEW_BORDER = QColor("#dfe3e8")
 
-ROW_HEIGHT = 86
+#: Высота строки списка чатов: имя (12pt) + последнее сообщение + серая строка.
+ROW_HEIGHT = 78
 INCOMING_ROW_HEIGHT = 76
 PANEL_WIDTH = 340
 

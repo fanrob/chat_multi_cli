@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from collections.abc import Sequence
+from dataclasses import replace
 from typing import Any, Final
 
 from chat_multi_cli.models import (
@@ -305,10 +306,15 @@ class Repo:
         """
         if not rows:
             return []
-        unread = self._unread_map(connection, [str(row["id"]) for row in rows])
+        ticket_ids = [str(row["id"]) for row in rows]
+        unread = self._unread_map(connection, ticket_ids)
+        names = self._last_sender_names(connection, ticket_ids)
         briefs: list[TicketBrief] = []
         for row in rows:
             ticket = self._to_ticket(connection, row)
+            last = ticket.last_message
+            if last is not None and names.get(ticket.id):
+                last = replace(last, sender_name=names[ticket.id])
             briefs.append(
                 TicketBrief(
                     id=ticket.id,
@@ -322,11 +328,37 @@ class Repo:
                     workshop_name=ticket.workshop_name,
                     owner=ticket.owner,
                     members=ticket.members,
-                    last_message=ticket.last_message,
+                    last_message=last,
                     unread_count=unread.get(ticket.id, 0),
                 )
             )
         return briefs
+
+    def _last_sender_names(
+        self, connection: sqlite3.Connection, ticket_ids: list[str]
+    ) -> dict[str, str]:
+        """Имя автора последнего сообщения по списку заявок — одним запросом.
+
+        Сервер в last_message отдаёт только роль отправителя, а имя для
+        строки списка лежит в истории (messages.sender_name). JOIN по
+        (ticket_id, seq = last_message_seq): совпадение ровно с тем
+        сообщением, чьё превью уже стоит в заявке. Если такого сообщения
+        локально ещё нет (история не синхронизирована) — имени нет, и UI
+        показывает роль.
+        """
+        if not ticket_ids:
+            return {}
+        placeholders = ", ".join("?" for _ in ticket_ids)
+        rows = connection.execute(
+            f"""
+            SELECT t.id AS ticket_id, m.sender_name AS sender_name
+            FROM tickets t
+            JOIN messages m ON m.ticket_id = t.id AND m.seq = t.last_message_seq
+            WHERE t.id IN ({placeholders})
+            """,
+            ticket_ids,
+        ).fetchall()
+        return {str(row["ticket_id"]): str(row["sender_name"] or "") for row in rows}
 
     def _unread_map(self, connection: sqlite3.Connection, ticket_ids: list[str]) -> dict[str, int]:
         placeholders = ", ".join("?" for _ in ticket_ids)
@@ -419,7 +451,8 @@ def _last_message_from_history(
     last_message в карточке, но история сообщений у клиента уже есть.
     """
     row = connection.execute(
-        "SELECT seq, sender, text FROM messages WHERE ticket_id = ? ORDER BY seq DESC LIMIT 1",
+        "SELECT seq, sender, sender_name, text FROM messages "
+        "WHERE ticket_id = ? ORDER BY seq DESC LIMIT 1",
         (ticket_id,),
     ).fetchone()
     if row is None:
@@ -429,6 +462,7 @@ def _last_message_from_history(
         seq=int(row["seq"]),
         sender=str(row["sender"]),
         preview=preview,
+        sender_name=str(row["sender_name"] or ""),
     )
 
 

@@ -266,11 +266,17 @@ class Member:
 
 @dataclass(frozen=True, slots=True)
 class LastMessage:
-    """Превью последнего сообщения в списке заявок."""
+    """Превью последнего сообщения в списке заявок.
+
+    sender_name сервер в карточке не отдаёт (там только роль отправителя),
+    поэтому поле по умолчанию пустое: его поднимает storage.repo из локальной
+    истории сообщений — см. Repo._last_sender_names.
+    """
 
     seq: int
     sender: str
     preview: str
+    sender_name: str = ""
 
     @classmethod
     def from_payload(cls, raw: Any) -> LastMessage:
@@ -280,6 +286,7 @@ class LastMessage:
             seq=_int(data, "seq", where),
             sender=_str(data, "sender", where),
             preview=_str(data, "preview", where),
+            sender_name=_opt_str(data, "sender_name") or "",
         )
 
 

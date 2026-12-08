@@ -220,10 +220,12 @@ class MainWindow(QMainWindow):
         if ticket is None:
             return
         messages = self.ctx.messages(ticket_id)
-        keep_position = not self.chat.at_bottom()
+        # Позицию чтения сохраняем: show_ticket сам вернёт диалог вниз, только
+        # если пользователь и так был внизу (новое сообщение догонит), а
+        # прочитанную вверх историю — не дёргает.
         self.masters = member_pairs(ticket)
         self.chat_page.set_masters(self.masters)
-        self.chat.show_ticket(ticket, messages, scroll_to_bottom=keep_position)
+        self.chat.show_ticket(ticket, messages, scroll_to_bottom=False)
 
     # --- действия: API в фоне, UI обновляется по готовности ---
 

@@ -19,7 +19,13 @@ from PySide6.QtWidgets import (
 
 from chat_multi_cli.models import TicketBrief
 from chat_multi_cli.ui import theme
-from chat_multi_cli.ui.viewmodels import INCOMING_TITLE, client_name, format_time
+from chat_multi_cli.ui.viewmodels import (
+    INCOMING_TITLE,
+    client_name,
+    format_time,
+    last_responder,
+    ticket_preview,
+)
 
 INCOMING_ROLE = Qt.ItemDataRole.UserRole + 1
 TICKET_ROLE = Qt.ItemDataRole.UserRole + 2
@@ -44,15 +50,22 @@ class TicketDelegate(QStyledItemDelegate):
         return QSize(theme.PANEL_WIDTH - 32, height)
 
     def paint(self, painter: QPainter, option: QStyleOptionViewItem, index: IndexT) -> None:
-        incoming = index.data(INCOMING_ROLE)
-        if incoming is not None:
-            self._paint_incoming(painter, option, index, incoming)
-            return
+        # Кисть и перо течут между строками: кисть бейджа «Входящие» оставалась
+        # активной и следующую заявку заливало целиком акцентным цветом.
+        # Ограничиваем состояние рисования рамкой save/restore.
+        painter.save()
+        try:
+            incoming = index.data(INCOMING_ROLE)
+            if incoming is not None:
+                self._paint_incoming(painter, option, index, incoming)
+                return
 
-        ticket: TicketBrief | None = index.data(TICKET_ROLE)
-        if ticket is None:
-            return
-        self._paint_ticket(painter, option, index, ticket)
+            ticket: TicketBrief | None = index.data(TICKET_ROLE)
+            if ticket is None:
+                return
+            self._paint_ticket(painter, option, index, ticket)
+        finally:
+            painter.restore()
 
     def _paint_incoming(
         self,
@@ -125,58 +138,61 @@ class TicketDelegate(QStyledItemDelegate):
             painter.drawRoundedRect(rect.adjusted(0, 0, -1, -1), 8, 8)
 
         muted = ticket.is_closed
-        title_color = theme.TEXT_DISABLED if muted else theme.TEXT
+        text_color = theme.TEXT_DISABLED if muted else theme.TEXT
         meta_color = theme.TEXT_DISABLED if muted else theme.TEXT_MUTED
 
         if ticket.unread_count and not muted:
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(theme.ACCENT)
-            painter.drawEllipse(rect.left() + 10, rect.top() + 18, 6, 6)
+            painter.drawEllipse(rect.left() + 10, rect.top() + 16, 6, 6)
 
-        painter.setFont(_font(10, bold=not muted))
-        painter.setPen(title_color)
-        subject_rect = rect.adjusted(24, 8, -80, 0)
+        name, preview, meta = row_lines(ticket)
+
+        # Имя клиента — заголовок строки: жирным и крупно.
+        painter.setFont(_font(12, bold=True))
+        painter.setPen(text_color)
+        name_rect = rect.adjusted(24, 9, -76, 0)
         painter.drawText(
-            subject_rect,
+            name_rect,
             int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop),
-            _elide(painter, subject_rect, ticket.subject),
+            _elide(painter, name_rect, name),
         )
 
-        painter.setFont(_font(9, bold=True))
-        painter.setPen(theme.TEXT_DISABLED if muted else theme.TEXT_MUTED)
-        number_rect = rect.adjusted(-76, 10, -12, 0)
+        # Номер заявки мелким текстом в правом верхнем углу.
+        painter.setFont(_font(8))
+        painter.setPen(meta_color)
+        number_rect = rect.adjusted(0, 12, -12, 0)
         painter.drawText(
             number_rect,
             int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop),
             f"№{ticket.id}",
         )
 
-        preview = _first_message_preview(ticket)
-        if preview:
+        # Последнее сообщение обычным текстом.
+        painter.setFont(_font(9))
+        painter.setPen(text_color)
+        preview_rect = rect.adjusted(24, 33, -24, -20)
+        painter.drawText(
+            preview_rect,
+            int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop),
+            _elide(painter, preview_rect, preview),
+        )
+
+        if meta:
             painter.setFont(_font(9))
             painter.setPen(meta_color)
-            preview_rect = rect.adjusted(24, 26, -24, -24)
+            meta_rect = rect.adjusted(24, 0, -70, -10)
             painter.drawText(
-                preview_rect,
-                int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop),
-                _elide(painter, preview_rect, preview),
+                meta_rect,
+                int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignBottom),
+                _elide(painter, meta_rect, meta),
             )
-
-        time = format_time(ticket.updated_at)
-        painter.setFont(_font(9))
-        painter.setPen(meta_color)
-        meta_rect = rect.adjusted(24, 0, -70, -10)
-        painter.drawText(
-            meta_rect,
-            int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignBottom),
-            _elide(painter, meta_rect, f"{client_name(ticket)} · {time}"),
-        )
 
         if muted:
             painter.setFont(_font(8))
             painter.setPen(theme.TEXT_DISABLED)
             painter.drawText(
-                rect.adjusted(-64, 0, -12, -12),
+                rect.adjusted(-64, 0, -12, -10),
                 int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignBottom),
                 "закрыта",
             )
@@ -187,10 +203,19 @@ def _badge_rect(rect: QRect, count: int) -> QRect:
     return QRect(rect.right() - size - 14, rect.top() + 12, size, 22)
 
 
-def _first_message_preview(ticket: TicketBrief) -> str:
-    """Начало первого сообщения заявки в одну строку."""
-    text = " ".join(ticket.text.split())
-    return text
+def row_lines(ticket: TicketBrief) -> tuple[str, str, str]:
+    """Содержимое строки списка чатов: имя клиента, последнее сообщение, серая строка.
+
+    Серая строка — кто ответил последним и время последнего сообщения.
+    Превью схлопываем в одну строку (в сообщении бывают переносы), потому
+    что рисуется оно в одну строку. Вынесено из paint, чтобы содержимое
+    строки можно было проверить без живой отрисовки.
+    """
+    preview = " ".join(ticket_preview(ticket).split())
+    meta = " · ".join(
+        part for part in (last_responder(ticket), format_time(ticket.updated_at)) if part
+    )
+    return client_name(ticket), preview, meta
 
 
 def _is_selected(option: QStyleOptionViewItem) -> bool:

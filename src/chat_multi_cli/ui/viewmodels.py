@@ -11,7 +11,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from typing import Final
 
-from chat_multi_cli.models import SENDER_CLIENT, TicketBrief
+from chat_multi_cli.models import SENDER_CLIENT, SENDER_LABELS, TicketBrief, label
 
 INCOMING_TITLE: Final = "Входящие заявки"
 
@@ -68,6 +68,38 @@ def client_name(ticket: TicketBrief) -> str:
     if ticket.client and ticket.client.display_name:
         return ticket.client.display_name
     return CLIENT_FALLBACK
+
+
+def ticket_preview(ticket: TicketBrief) -> str:
+    """Превью заявки: последнее сообщение, иначе текст, с которым её создали.
+
+    Новая заявка может ещё не иметь сообщений в диалоге — тогда показываем
+    текст клиента. Если же он дописал что-то, не дожидаясь принятия, видно
+    самое свежее.
+    """
+    last = ticket.last_message
+    if last is not None and last.preview:
+        return last.preview
+    if ticket.text.strip():
+        return ticket.text.strip()
+    return ticket.subject
+
+
+def last_responder(ticket: TicketBrief) -> str:
+    """Кто ответил последним — для серой строки списка чатов.
+
+    Мастер показывается по имени из локальной истории (last_message.sender_name
+    поднимает Repo._last_sender_names), клиента имя не повторяет: оно и так
+    стоит крупно строкой выше, а sender_name сообщения клиента — это как раз
+    его display_name. Если имени ещё нет (история не синхронизирована),
+    показываем роль.
+    """
+    last = ticket.last_message
+    if last is None:
+        return ""
+    if last.sender == SENDER_CLIENT:
+        return label(SENDER_LABELS, last.sender)
+    return last.sender_name.strip() or label(SENDER_LABELS, last.sender)
 
 
 def ticket_time(ticket: TicketBrief) -> str:

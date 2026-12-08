@@ -343,6 +343,98 @@ def test_incoming_preview_prefers_last_message_then_ticket_text() -> None:
     assert _preview(no_text) == "Не закрывается багажник"
 
 
+def test_ticket_row_lines_client_message_and_responder() -> None:
+    """Строка чата: имя клиента, последнее сообщение, кто ответил и время."""
+    from dataclasses import replace
+
+    from chat_multi_cli.models import ClientBrief, LastMessage, TicketBrief
+    from chat_multi_cli.ui.ticket_list import row_lines
+    from chat_multi_cli.ui.viewmodels import format_time
+
+    ticket = TicketBrief(
+        id="t1",
+        status="in_progress",
+        subject="Не открывается дверь",
+        created_at="2026-02-01T10:00:00+00:00",
+        updated_at="2026-02-01T10:05:00+00:00",
+        text="Дверь не открывается",
+        client=ClientBrief(id="c1", display_name="Пётр"),
+        last_message=LastMessage(
+            seq=2,
+            sender="master",
+            preview="Запишитесь\nна завтра",
+            sender_name="Иванов Иван",
+        ),
+    )
+
+    name, preview, meta = row_lines(ticket)
+    assert name == "Пётр"
+    assert preview == "Запишитесь на завтра", "переносы строк схлопываются в одну"
+    assert meta == f"Иванов Иван · {format_time(ticket.updated_at)}"
+
+    # Клиент в серой строке не повторяется — там роль.
+    from_client = replace(
+        ticket,
+        last_message=LastMessage(seq=3, sender="client", preview="Да, жду", sender_name="Пётр"),
+    )
+    assert row_lines(from_client)[2].startswith("Клиент ·")
+
+    # Новой заявки переписки ещё нет: превью — её текст, серая строка — время.
+    fresh = replace(ticket, last_message=None)
+    _, fresh_preview, fresh_meta = row_lines(fresh)
+    assert fresh_preview == "Дверь не открывается"
+    assert fresh_meta == format_time(ticket.updated_at)
+
+
+def _long_dialog(window: MainWindow) -> None:
+    """Дописать в t1 столько сообщений, чтобы переписка была длиннее окна."""
+    for seq in range(4, 40):
+        payload = message_payload(
+            f"m{seq}",
+            seq=seq,
+            ticket_id="t1",
+            text=f"Сообщение номер {seq}: " + "багажник всё ещё заклинило, нужен ремонт. " * 3,
+        )
+        window.ctx.writer.run_sync(partial(upsert_message, message=Message.from_payload(payload)))
+
+
+def _settle(app: QApplication) -> None:
+    """Дать event loop'у отработать отложенные layout и таймеры прокрутки."""
+    for _ in range(3):
+        app.processEvents()
+
+
+def test_opening_ticket_scrolls_dialog_to_bottom(window: MainWindow) -> None:
+    """Чат открывается доскролленным вниз, даже когда стек стоял на «Входящих»."""
+    assert window.stack.currentWidget() is window.incoming_view, "чат должен быть скрыт"
+    _long_dialog(window)
+
+    window._open_ticket("t1")
+    _settle(QApplication)
+
+    bar = window.chat.scroll_area.verticalScrollBar()
+    assert bar.maximum() > 0, "переписка должна быть длиннее окна"
+    assert bar.value() == bar.maximum(), "диалог должен быть доскроллен до низа"
+    assert window.chat._scroll_request is None, "запрос прокрутки должен быть закрыт"
+
+
+def test_reload_keeps_reading_position(window: MainWindow) -> None:
+    """Обновление списка не дёргает диалог, который читают вверх."""
+    _long_dialog(window)
+    window._open_ticket("t1")
+    _settle(QApplication)
+
+    bar = window.chat.scroll_area.verticalScrollBar()
+    assert bar.maximum() > 0
+    bar.setValue(bar.maximum() - 500)
+    read_position = bar.value()
+
+    window._on_batch(None)
+    _settle(QApplication)
+
+    assert bar.value() == read_position, "позиция чтения должна сохраниться"
+
+
 def _tile_for_kind(window: MainWindow, kind: str) -> AttachmentTile:
     window._open_ticket("t1")
     QApplication.processEvents()
