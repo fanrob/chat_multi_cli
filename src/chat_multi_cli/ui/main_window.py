@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import mimetypes
 import uuid
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
@@ -36,7 +37,7 @@ from chat_multi_cli.models import (
 from chat_multi_cli.services import AppContext
 from chat_multi_cli.ui import theme
 from chat_multi_cli.ui.attachments import PhotoViewer, open_in_system, write_temp_file
-from chat_multi_cli.ui.chat_view import PHOTO_SUFFIXES, ChatPage, ChatView
+from chat_multi_cli.ui.chat_view import ChatPage, ChatView, is_photo_attachment
 from chat_multi_cli.ui.incoming_view import IncomingView
 from chat_multi_cli.ui.master_picker import MasterPicker
 from chat_multi_cli.ui.tasks import SyncBridge, TaskRunner
@@ -86,15 +87,19 @@ def _local_attachment(path_str: str, created_at: str) -> Attachment:
         size = path.stat().st_size
     except OSError:
         size = 0
-    return Attachment(
+    mime_type = mime or "application/octet-stream"
+    attachment = Attachment(
         attachment_id=f"{LOCAL_ID_PREFIX}{uuid.uuid4().hex}",
-        kind="photo" if path.suffix.lower() in PHOTO_SUFFIXES else "file",
+        kind="file",
         filename=path.name,
-        mime_type=mime or "application/octet-stream",
+        mime_type=mime_type,
         size=size,
         source=path_str,
         created_at=created_at,
     )
+    # Решение «фото или файл» — одна функция на всё приложение, чтобы
+    # оптимистичный пузырь не отличался от серверной копии.
+    return replace(attachment, kind="photo" if is_photo_attachment(attachment) else "file")
 
 
 class MainWindow(QMainWindow):
@@ -134,6 +139,7 @@ class MainWindow(QMainWindow):
         self.chat.reopen_requested.connect(self._reopen_ticket)
         self.chat.attach_requested.connect(self._attach)
         self.chat.attachment_requested.connect(self._open_attachment)
+        self.chat.files_dropped.connect(self._add_attachments)
         self.chat.more_requested.connect(self._more_actions)
         self.chat.back_requested.connect(self.panel.select_incoming)
 
@@ -349,13 +355,26 @@ class MainWindow(QMainWindow):
         )
 
     def _attach(self) -> None:
+        """Диалог выбора вложений: любой тип файла, первым — «Все файлы»."""
         paths, _ = QFileDialog.getOpenFileNames(
             self,
             "Прикрепить файлы",
             "",
-            "Изображения (*.png *.jpg *.jpeg *.webp);;Все файлы (*)",
+            "Все файлы (*);;"
+            "Изображения (*.png *.jpg *.jpeg *.webp *.gif *.bmp *.tiff *.tif *.heic);;"
+            "Документы (*.pdf *.doc *.docx *.xls *.xlsx *.txt *.rtf);;"
+            "Архивы (*.zip *.rar *.7z *.tar *.gz)",
         )
-        if not paths:
+        self._add_attachments(list(paths))
+
+    def _add_attachments(self, paths: list[str]) -> None:
+        """Кладёт файлы в ленту подготовки: из диалога или сбросом в чат.
+
+        В закрытую заявку ничего не прикрепляем — кнопка 📎 там выключена,
+        но drop приходит мимо неё.
+        """
+        ticket = self.chat.ticket
+        if not paths or ticket is None or ticket.is_closed:
             return
         strip = self.chat.composer.attachments
         strip.set_files(strip.paths + list(paths))
@@ -396,9 +415,7 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _is_photo(attachment: Attachment) -> bool:
-        return attachment.kind == "photo" or attachment.filename.lower().endswith(
-            PHOTO_SUFFIXES
-        )
+        return is_photo_attachment(attachment)
 
     # --- прочее ---
 

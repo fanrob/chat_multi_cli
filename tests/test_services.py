@@ -8,7 +8,7 @@ import pytest
 
 from chat_multi_cli.api.errors import ApiError
 from chat_multi_cli.config import ConfigStore, Paths
-from chat_multi_cli.services import AppContext, SetupRequired
+from chat_multi_cli.services import MAX_ATTACHMENT_BYTES, AppContext, SetupRequired
 from tests.conftest import BASE_URL
 from tests.fake_server import FakeServer, seeded_server
 
@@ -93,6 +93,40 @@ def test_upload_attachment_and_send(
     message = app_ctx.send("t1", "Смотрите фото", [str(path)])
     assert message.has_attachments
     assert message.attachments[0].filename == "photo.jpg"
+
+
+def test_send_accepts_any_file_type(app_ctx: AppContext, tmp_path: Path) -> None:
+    """Белого списка mime-типов нет — на сервер уходит и исполняемый файл."""
+    installer = tmp_path / "setup.exe"
+    installer.write_bytes(b"MZ\x90\x00")
+
+    message = app_ctx.send("t1", "Вот установщик", [str(installer)])
+
+    assert message.attachments[0].filename == "setup.exe"
+    assert message.attachments[0].kind == "file"
+
+
+def test_send_rejects_oversized_attachment_before_upload(
+    app_ctx: AppContext, fake_server: FakeServer, tmp_path: Path
+) -> None:
+    """Файл больше лимита отклоняем до загрузки: трафик не тратим впустую."""
+    big = tmp_path / "big.zip"
+    big.write_bytes(b"x" * (MAX_ATTACHMENT_BYTES + 1))
+    before = set(fake_server.uploaded)
+
+    with pytest.raises(ApiError) as excinfo:
+        app_ctx.send("t1", "Вот архив", [str(big)])
+
+    assert excinfo.value.code == "payload_too_large"
+    assert set(fake_server.uploaded) == before, "файл не должен уходить на сервер"
+
+
+def test_send_missing_file_reports_friendly_error(app_ctx: AppContext, tmp_path: Path) -> None:
+    """Файл удалили между прикреплением и отправкой — внятная ошибка, а не стек."""
+    with pytest.raises(ApiError) as excinfo:
+        app_ctx.send("t1", "Текст", [str(tmp_path / "gone.txt")])
+
+    assert "gone.txt" in str(excinfo.value)
 
 
 def test_mark_read(app_ctx: AppContext) -> None:

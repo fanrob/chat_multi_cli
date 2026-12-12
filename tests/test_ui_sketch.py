@@ -12,7 +12,7 @@ from functools import partial
 from pathlib import Path
 
 import pytest
-from PySide6.QtCore import QRect, Qt
+from PySide6.QtCore import QMimeData, QRect, Qt, QUrl
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QFrame, QMessageBox
 
@@ -22,7 +22,13 @@ import chat_multi_cli.ui.main_window as main_window
 from chat_multi_cli.models import Attachment, Message
 from chat_multi_cli.services import AppContext
 from chat_multi_cli.storage.writer import upsert_message
-from chat_multi_cli.ui.chat_view import AttachmentTile, MessageBubble, SystemBubble
+from chat_multi_cli.ui.attachments import write_temp_file
+from chat_multi_cli.ui.chat_view import (
+    AttachmentTile,
+    MessageBubble,
+    SystemBubble,
+    is_photo_attachment,
+)
 from chat_multi_cli.ui.main_window import MainWindow
 from chat_multi_cli.ui.style import QSS
 from chat_multi_cli.ui.tasks import TaskRunner
@@ -127,6 +133,81 @@ def test_send_appends_own_message(window: MainWindow) -> None:
     last = window.chat.messages[-1]
     assert last.sender == "master"
     assert last.text == "Проверка связи"
+
+
+def test_send_attachment_without_text(window: MainWindow, tmp_path: Path) -> None:
+    """Файл без подписи — нормальный сценарий: отправляется и попадает в диалог."""
+    window._open_ticket("t1")
+    doc = tmp_path / "чек.pdf"
+    doc.write_bytes(b"%PDF-1.4")
+    window.chat.composer.attachments.set_files([str(doc)])
+
+    window.chat.composer.send_message()
+
+    assert window.chat.composer.input.toPlainText() == ""
+    assert window.chat.composer.attachments.paths == [], "лента подготовки должна опустеть"
+    last = window.chat.messages[-1]
+    assert last.text == ""
+    assert [item.filename for item in last.attachments] == ["чек.pdf"]
+
+
+def test_empty_composer_sends_nothing(window: MainWindow) -> None:
+    """Ни текста, ни файлов — отправлять нечего, сообщение не создаётся."""
+    window._open_ticket("t1")
+    count = len(window.chat.messages)
+
+    window.chat.composer.send_message()
+
+    assert len(window.chat.messages) == count
+
+
+class _FakeDrop:
+    """Подмена QDropEvent: Qt не даёт создать событие напрямую."""
+
+    def __init__(self, mime: QMimeData) -> None:
+        self._mime = mime
+        self.accepted = False
+
+    def mimeData(self) -> QMimeData:
+        return self._mime
+
+    def acceptProposedAction(self) -> None:
+        self.accepted = True
+
+
+def test_dropped_files_are_attached(window: MainWindow, tmp_path: Path) -> None:
+    """Файл из проводника, уроненный в чат, попадает в ленту подготовки."""
+    window._open_ticket("t1")
+    doc = tmp_path / "scan.png"
+    doc.write_bytes(b"\x89PNG\r\n")
+    mime = QMimeData()
+    mime.setUrls([QUrl.fromLocalFile(str(doc))])
+    event = _FakeDrop(mime)
+
+    window.chat.dropEvent(event)  # type: ignore[arg-type]
+
+    assert event.accepted
+    assert window.chat.composer.attachments.paths == [str(doc)]
+
+    # В закрытую заявку файлы не прикрепляются: кнопка 📎 там выключена,
+    # а drop приходит мимо неё.
+    window.chat.composer.attachments.set_files([])
+    window._close_ticket()
+    window.chat.dropEvent(_FakeDrop(mime))  # type: ignore[arg-type]
+    assert window.chat.composer.attachments.paths == []
+
+
+def test_non_file_drop_is_ignored(window: MainWindow) -> None:
+    """Перетаскивание текста или картинки без файла на диске не считается вложением."""
+    window._open_ticket("t1")
+    mime = QMimeData()
+    mime.setText("просто текст")
+    event = _FakeDrop(mime)
+
+    window.chat.dropEvent(event)  # type: ignore[arg-type]
+
+    assert not event.accepted
+    assert window.chat.composer.attachments.paths == []
 
 
 class _DeferredRunner(TaskRunner):
@@ -415,7 +496,61 @@ def test_opening_ticket_scrolls_dialog_to_bottom(window: MainWindow) -> None:
     bar = window.chat.scroll_area.verticalScrollBar()
     assert bar.maximum() > 0, "переписка должна быть длиннее окна"
     assert bar.value() == bar.maximum(), "диалог должен быть доскроллен до низа"
-    assert window.chat._scroll_request is None, "запрос прокрутки должен быть закрыт"
+    # Запрос «вниз» остаётся в силе: контент ещё может вырасти (layout,
+    # дозагрузка), и любой рост должен снова вести диалог вниз.
+    assert window.chat._scroll_request is not None
+    assert window.chat._scroll_request.to_bottom
+
+
+def test_dialog_follows_bottom_when_content_grows(window: MainWindow) -> None:
+    """Дозагрузка истории после открытия не оставляет диалог в середине."""
+    _long_dialog(window)
+    window._open_ticket("t1")
+    _settle(QApplication)
+
+    bar = window.chat.scroll_area.verticalScrollBar()
+    assert bar.maximum() > 0
+    assert bar.value() == bar.maximum()
+
+    # Контент доехал позже (отложенный layout / новые сообщения).
+    for seq in range(40, 46):
+        payload = message_payload(
+            f"m{seq}",
+            seq=seq,
+            ticket_id="t1",
+            text=f"Ещё сообщение {seq}: " + "и оно тоже длинное. " * 4,
+        )
+        window.ctx.writer.run_sync(partial(upsert_message, message=Message.from_payload(payload)))
+    window.chat.messages = window.ctx.messages("t1")
+    window.chat.redraw()
+    _settle(QApplication)
+
+    assert bar.value() == bar.maximum(), "диалог должен снова быть внизу"
+
+
+def test_reload_before_scroll_settles_keeps_bottom(window: MainWindow) -> None:
+    """Обновление списка раньше, чем отработала прокрутка открытия, не держит диалог вверху.
+
+    Так бывает в живом приложении: open_ticket ставит прокрутку вниз, а
+    mark_read отвечает раньше, чем отложенный flush её применил — и
+    show_ticket(scroll_to_bottom=False) с перерисовкой затирает запрос.
+    """
+    _long_dialog(window)
+    bar = window.chat.scroll_area.verticalScrollBar()
+    # Диалог уже разложен (maximum > 0), но сигналы rangeChanged не доходят —
+    # как будто прокрутка ещё не отработала.
+    bar.blockSignals(True)
+
+    window._open_ticket("t1")
+    assert bar.maximum() > 0, "переписка должна быть разложена до обновления списка"
+    assert bar.value() == 0, "прокрутка ещё не применялась"
+
+    window._on_batch(None)
+
+    bar.blockSignals(False)
+    _settle(QApplication)
+
+    assert bar.value() == bar.maximum(), "диалог должен быть доскроллен до низа"
 
 
 def test_reload_keeps_reading_position(window: MainWindow) -> None:
@@ -516,3 +651,43 @@ def test_local_attachment_skips_download(
     window._open_attachment(attachment)
 
     assert opened == [doc]
+
+
+def test_photo_detection_follows_mime_type() -> None:
+    """Фото решается по mime-типу: типов файлов много, суффикс один врёт."""
+
+    def make(filename: str, mime: str) -> Attachment:
+        return Attachment(
+            attachment_id="a_1",
+            kind="file",
+            filename=filename,
+            mime_type=mime,
+            size=1,
+            source="client",
+            created_at="",
+        )
+
+    assert is_photo_attachment(make("scan.tiff", "image/tiff"))
+    assert is_photo_attachment(make("photo.heic", "image/heic"))
+    assert not is_photo_attachment(make("doc.pdf", "application/pdf"))
+    # mime неизвестен — решаем по расширению (старые записи сервера).
+    assert is_photo_attachment(make("photo.jpg", "application/octet-stream"))
+    assert is_photo_attachment(make("photo.jpg", ""))
+    assert not is_photo_attachment(make("data.bin", "application/octet-stream"))
+
+
+def test_write_temp_file_keeps_same_name_apart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Два скачанных файла с одинаковым именем не затирают друг друга."""
+    import tempfile as tempfile_module
+
+    monkeypatch.setattr(tempfile_module, "gettempdir", lambda: str(tmp_path))
+
+    first = write_temp_file("photo.jpg", b"first")
+    second = write_temp_file("photo.jpg", b"second")
+
+    assert first != second
+    assert first.read_bytes() == b"first"
+    assert second.read_bytes() == b"second"
+    assert second.name.startswith("photo-") and second.name.endswith(".jpg")

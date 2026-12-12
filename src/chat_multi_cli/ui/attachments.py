@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+import uuid
 from pathlib import Path
 
 from PySide6.QtCore import Qt
@@ -38,10 +39,18 @@ TEMP_DIRNAME = "chat_multi_cli"
 
 
 def write_temp_file(filename: str, data: bytes) -> Path:
-    """Кладёт байты во временный файл и возвращает путь к нему."""
+    """Кладёт байты во временный файл и возвращает путь к нему.
+
+    Имя делаем уникальным, если такой файл уже есть: два скачанных вложения
+    с одинаковым именем (photo.jpg из разных заявок) не должны затирать друг
+    друга — иначе открытый ранее файл внезапно меняет содержимое.
+    """
     directory = Path(tempfile.gettempdir()) / TEMP_DIRNAME
     directory.mkdir(parents=True, exist_ok=True)
-    path = directory / Path(filename).name
+    base = Path(Path(filename).name or "file")
+    path = directory / base.name
+    if path.exists():
+        path = directory / f"{base.stem}-{uuid.uuid4().hex[:8]}{base.suffix}"
     path.write_bytes(data)
     return path
 

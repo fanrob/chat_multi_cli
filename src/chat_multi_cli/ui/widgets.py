@@ -2,9 +2,52 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor
+import os
+
+from PySide6.QtCore import QMimeData, Qt
+from PySide6.QtGui import QColor, QDragEnterEvent, QDragMoveEvent, QDropEvent
 from PySide6.QtWidgets import QLabel, QLayout, QVBoxLayout, QWidget
+
+
+def local_file_paths(mime_data: QMimeData) -> list[str]:
+    """Локальные файлы из перетаскивания; чужие буферы игнорируем.
+
+    Из браузера или редактора тянут url без файла на диске — такие
+    пропускаем: прикреплять нечего. Пути приводим к виду ОС: Qt отдаёт
+    их с прямыми слешами, а файловый диалог — с обратными, и разные
+    записи одного файла ломают сравнение и поиск по кэшу.
+    """
+    if not mime_data.hasUrls():
+        return []
+    paths = [url.toLocalFile() for url in mime_data.urls() if url.isLocalFile()]
+    return [os.path.normpath(path) for path in paths if path]
+
+
+class FileDropMixin:
+    """Перетаскивание файлов из проводника в чат.
+
+    Подмешивается к QWidget-потомку (миксин идёт первым в bases): виджет
+    вызывает setAcceptDrops(True) и реализует _on_files_dropped(paths).
+    Пустые перетаскивания (текст, картинки из буфера) не принимаются.
+    """
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        if local_file_paths(event.mimeData()):
+            event.acceptProposedAction()
+
+    def dragMoveEvent(self, event: QDragMoveEvent) -> None:
+        if local_file_paths(event.mimeData()):
+            event.acceptProposedAction()
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        paths = local_file_paths(event.mimeData())
+        if paths:
+            self._on_files_dropped(paths)
+            event.acceptProposedAction()
+
+    def _on_files_dropped(self, paths: list[str]) -> None:
+        """Что делать с упавшими файлами — решает виджет-владелец."""
+        raise NotImplementedError
 
 
 def clear_layout(layout: QLayout) -> None:

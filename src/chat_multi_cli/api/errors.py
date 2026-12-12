@@ -39,6 +39,8 @@ ERROR_TEXT: Final[Mapping[str, str]] = {
     "cursor_expired": "Лента обнулилась, нужна полная перезагрузка",
     "rate_limited": "Слишком много запросов, подождите",
     "server_error": "Ошибка сервера, повторим попытку",
+    "payload_too_large": "Файл больше 20 МБ — уменьшите его размер",
+    "unsupported_mime_type": "Сервер не принял этот тип файла",
 }
 
 

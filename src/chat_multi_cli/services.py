@@ -60,6 +60,9 @@ logger = logging.getLogger(__name__)
 BOOTSTRAP_TICKETS_LIMIT = 50
 BOOTSTRAP_MESSAGES_LIMIT = 100
 
+#: Лимит размера одного вложения на сервере (README, раздел 6.5).
+MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
+
 
 class SetupRequired(Exception):
     """Мастер ещё не ввёл ФИО или адрес сервера — нужен диалог настроек."""
@@ -255,7 +258,15 @@ class AppContext:
         return ticket
 
     def send(self, ticket_id: str, text: str, paths: Sequence[str] = ()) -> Message:
-        """Загрузить вложения, отправить сообщение, запомнить его в кэше."""
+        """Загрузить вложения, отправить сообщение, запомнить его в кэше.
+
+        Тип файла не проверяется — на сервере нет белого списка, поэтому
+        сюда годится что угодно. Остаётся только лимит размера: его
+        проверяем до загрузки, чтобы не отдавать трафик впустую ради
+        заведомого отказа сервера.
+        """
+        for path in paths:
+            self._check_attachment(Path(path))
         attachment_ids = [
             self.client.upload_attachment(Path(path), ticket_id=ticket_id).attachment_id
             for path in paths
@@ -267,6 +278,24 @@ class AppContext:
         )
         self.writer.run_sync(partial(upsert_message, message=message))
         return message
+
+    @staticmethod
+    def _check_attachment(path: Path) -> None:
+        """Лимит размера и доступность файла — до начала загрузки."""
+        try:
+            size = path.stat().st_size
+        except OSError as exc:
+            raise ApiError(
+                422,
+                "validation_error",
+                f"Файл недоступен: {path.name}",
+            ) from exc
+        if size > MAX_ATTACHMENT_BYTES:
+            raise ApiError(
+                413,
+                "payload_too_large",
+                f"{path.name}: файл больше {MAX_ATTACHMENT_BYTES // (1024 * 1024)} МБ",
+            )
 
     def download_attachment(self, attachment_id: str) -> bytes:
         """Скачать файл вложения (в том числе фото клиента) с сервера."""

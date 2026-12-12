@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from chat_multi_cli.ui.widgets import clear_layout
+from chat_multi_cli.ui.widgets import FileDropMixin, clear_layout
 
 
 class ComposerInput(QTextEdit):
@@ -91,11 +91,12 @@ def _basename(path: str) -> str:
     return path.replace("\\", "/").rsplit("/", 1)[-1]
 
 
-class Composer(QFrame):
+class Composer(FileDropMixin, QFrame):
     """Нижний блок: вложения, ввод, отправка и действия по заявке."""
 
     send_requested = Signal(str)
     attach_requested = Signal()
+    files_dropped = Signal(list)
     close_requested = Signal()
     add_master_requested = Signal()
     back_requested = Signal()
@@ -105,6 +106,7 @@ class Composer(QFrame):
     def __init__(self) -> None:
         super().__init__()
         self.setObjectName("composer")
+        self.setAcceptDrops(True)
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 8, 0, 0)
         root.setSpacing(0)
@@ -118,12 +120,15 @@ class Composer(QFrame):
 
         self.attach_button = QPushButton("📎")
         self.attach_button.setObjectName("iconButton")
-        self.attach_button.setToolTip("Прикрепить фото или файл")
+        self.attach_button.setToolTip("Прикрепить файл любого типа")
         self.attach_button.setFixedSize(40, 40)
         self.attach_button.clicked.connect(self.attach_requested.emit)
         row.addWidget(self.attach_button)
 
         self.input = ComposerInput()
+        # Поле ввода не принимает перетаскивание: файлы из проводника
+        # подхватывает ChatView и прикрепляет их, а не вставляет путь текстом.
+        self.input.setAcceptDrops(False)
         self.input.send_pressed.connect(self.send_message)
         row.addWidget(self.input, 1)
 
@@ -173,9 +178,19 @@ class Composer(QFrame):
 
         root.addWidget(self.action_bar)
 
+    def _on_files_dropped(self, paths: list[str]) -> None:
+        """Файлы из проводника упали на поле ввода — отдаём на прикрепление."""
+        if paths:
+            self.files_dropped.emit(paths)
+
     def send_message(self) -> None:
+        """Отправляет текст и/или прикреплённые файлы.
+
+        Вложение без текста — нормальный сценарий (сервер принимает сообщение
+        с файлами и пустым текстом), поэтому проверяем и то, и другое.
+        """
         text = self.input.toPlainText().strip()
-        if text:
+        if text or self.attachments.paths:
             self.send_requested.emit(text)
             self.input.clear()
 

@@ -26,7 +26,7 @@ from chat_multi_cli.models import (
 )
 from chat_multi_cli.ui.composer import Composer
 from chat_multi_cli.ui.viewmodels import client_name, format_message_time
-from chat_multi_cli.ui.widgets import clear_layout
+from chat_multi_cli.ui.widgets import FileDropMixin, clear_layout
 
 DELIVERY_MARKS = {
     "read": "✓✓ прочитано",
@@ -36,7 +36,23 @@ DELIVERY_MARKS = {
     "failed": "не отправлено",
 }
 
-PHOTO_SUFFIXES = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp")
+PHOTO_SUFFIXES = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tiff", ".tif", ".heic")
+
+
+def is_photo_attachment(attachment: Attachment) -> bool:
+    """Фото ли вложение.
+
+    Типов файлов много, и по одному суффиксу их не отличить (`.heic`,
+    `.tiff` — картинки), поэтому решаем по mime-типу. Суффикс — запасной
+    признак для записей, где mime-тип пуст или пришёл как
+    `application/octet-stream` (сервер не смог определить тип сам).
+    """
+    mime = (attachment.mime_type or "").strip().lower()
+    if mime.startswith("image/"):
+        return True
+    if mime and mime != "application/octet-stream":
+        return False
+    return attachment.filename.lower().endswith(PHOTO_SUFFIXES)
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,6 +81,11 @@ class _ScrollRequest:
     generation нужен, чтобы отложенный flush старого запроса не закрыл новый:
     подряд идут сразу два запроса (открытие чата и его перерисовка), и без
     нумерации первый таймер погасил бы второй.
+
+    Запрос «вниз» не гаснет после применения: контент ещё может вырасти
+    (отложенный layout, дозагрузка истории), и каждый рост диапазона должен
+    снова вести диалог вниз. Снимается он, только когда диалог уводят вверх
+    (см. ChatView._on_value_changed) или запрос заменяют новым.
     """
 
     #: True — в самый низ, False — вернуть value (позиция чтения).
@@ -143,7 +164,7 @@ class AttachmentTile(QFrame):
         layout.setContentsMargins(8, 8, 8, 6)
         layout.setSpacing(2)
 
-        is_photo = attachment.filename.lower().endswith(PHOTO_SUFFIXES)
+        is_photo = is_photo_attachment(attachment)
         icon = QLabel("🖼" if is_photo else "📄")
         icon.setObjectName("attachmentIcon")
         layout.addWidget(icon)
@@ -187,11 +208,14 @@ class MessageBubble(QWidget):
         inner.setContentsMargins(12, 9, 12, 8)
         inner.setSpacing(4)
 
-        text = QLabel(message.text)
-        text.setObjectName("bubbleText")
-        text.setWordWrap(True)
-        text.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        inner.addWidget(text)
+        if message.text:
+            # Сообщение может состоять из одних вложений — пустую строку
+            # в пузырь не добавляем.
+            text = QLabel(message.text)
+            text.setObjectName("bubbleText")
+            text.setWordWrap(True)
+            text.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            inner.addWidget(text)
 
         for attachment in message.attachments:
             tile = AttachmentTile(attachment)
@@ -242,12 +266,13 @@ class SystemBubble(QWidget):
         layout.addWidget(label, 0, Qt.AlignmentFlag.AlignHCenter)
 
 
-class ChatView(QWidget):
+class ChatView(FileDropMixin, QWidget):
     """История переписки + поле ввода."""
 
     send_requested = Signal(str)
     attach_requested = Signal()
     attachment_requested = Signal(object)
+    files_dropped = Signal(list)
     close_requested = Signal()
     reopen_requested = Signal()
     add_master_requested = Signal()
@@ -256,6 +281,7 @@ class ChatView(QWidget):
 
     def __init__(self) -> None:
         super().__init__()
+        self.setAcceptDrops(True)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
@@ -268,7 +294,9 @@ class ChatView(QWidget):
         self.scroll_area.setWidgetResizable(True)
         self.scroll_area.setFrameShape(QFrame.Shape.NoFrame)
         self.scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.scroll_area.verticalScrollBar().rangeChanged.connect(self._on_range_changed)
+        bar = self.scroll_area.verticalScrollBar()
+        bar.rangeChanged.connect(self._on_range_changed)
+        bar.valueChanged.connect(self._on_value_changed)
 
         self.bubble_host = QWidget()
         self.bubble_host.setObjectName("chatBackground")
@@ -286,6 +314,7 @@ class ChatView(QWidget):
         self.composer.add_master_requested.connect(self.add_master_requested.emit)
         self.composer.more_requested.connect(self.more_requested.emit)
         self.composer.back_requested.connect(self.back_requested.emit)
+        self.composer.files_dropped.connect(self.files_dropped.emit)
         layout.addWidget(self.composer)
 
         self.ticket: Ticket | None = None
@@ -295,6 +324,11 @@ class ChatView(QWidget):
         #: активный запрос прокрутки и счётчик поколений для flush'ей
         self._scroll_request: _ScrollRequest | None = None
         self._scroll_generation = 0
+
+    def _on_files_dropped(self, paths: list[str]) -> None:
+        """Файлы из проводника упали в чат — отдаём их на прикрепление."""
+        if paths:
+            self.files_dropped.emit(paths)
 
     def show_ticket(
         self,
@@ -319,7 +353,14 @@ class ChatView(QWidget):
         self._request_scroll(to_bottom=True)
 
     def _restore_scroll(self, value: int) -> None:
-        """Вернуть прежнюю позицию чтения после перерисовки."""
+        """Вернуть прежнюю позицию чтения после перерисовки.
+
+        Активный запрос «вниз» не отменяется: позиция чтения на этот момент
+        может быть нулём (диалог только что открыт, прокрутка ещё не
+        отработала), и её восстановление заперло бы чат вверху.
+        """
+        if self._scroll_request is not None and self._scroll_request.to_bottom:
+            return
         self._request_scroll(to_bottom=False, value=value)
 
     def _request_scroll(self, *, to_bottom: bool, value: int = 0) -> None:
@@ -342,14 +383,29 @@ class ChatView(QWidget):
         if self._scroll_request is not None:
             self._apply_scroll(self._scroll_request)
 
+    def _on_value_changed(self, value: int) -> None:
+        """Диалог увёли вверх (колесо, ползунок) — следование вниз снимается.
+
+        Своё setValue в _apply_scroll значением от bottom-запроса не считается:
+        оно всегда попадает в нижние 60 пикселей от maximum.
+        """
+        request = self._scroll_request
+        if request is None or not request.to_bottom:
+            return
+        bar = self.scroll_area.verticalScrollBar()
+        if bar.maximum() > 0 and bar.maximum() - value > 60:
+            self._scroll_request = None
+
     def _apply_scroll(self, request: _ScrollRequest) -> None:
         bar = self.scroll_area.verticalScrollBar()
         if request.to_bottom:
             bar.setValue(bar.maximum())
-        else:
-            bar.setValue(min(request.value, bar.maximum()))
+            # Низ не фиксируем раз и навсегда: пока диалог не отдали вверх,
+            # каждый новый рост диапазона снова должен вести вниз (см. _ScrollRequest).
+            return
+        bar.setValue(min(request.value, bar.maximum()))
         # maximum == 0 — перерисовка ещё не дошла до конца либо чат короче
-        # окна: запрос остаётся в силе, пока контент не встанет на место.
+        # окна: восстановление позиции остаётся в силе, пока контент не встанет.
         if self.isVisible() and bar.maximum() > 0:
             self._scroll_request = None
 
